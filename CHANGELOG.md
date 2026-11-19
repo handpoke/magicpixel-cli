@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Fixed
 - `.magicpixel/state.json` is never seen half written: it is saved under a hidden staging name and renamed into place, and a file that does not parse is read again a few times before it is set aside as corrupt. A one-off command run beside `sync --watch` used to catch the watcher mid-save, set the whole state aside and start a full sync of every sprite.
 - `push` and `sync --watch`: a local edit whose artboard was deleted in MagicPixel is sent again as a new file instead of asking you to run `sync`.
+- When the watcher's periodic full check also pulls a change, it no longer says your whole library was "already up to date"; that line now only follows an artboard Sync.
 
 ## [0.6.7] - 2026-11-18
 
