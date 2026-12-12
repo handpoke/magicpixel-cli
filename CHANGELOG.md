@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.8] - 2026-12-12
+
 ### Added
 - Unity: an artboard's 9-slice guides from MagicPixel become the sprite's border in its `.meta` (with a Full Rect mesh, so Tiled draw mode works). Only those two lines change; pivot, pixels per unit and every other importer setting stay, and a sprite whose artboard has no guides is never touched.
 
@@ -158,6 +160,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rejected-key errors point to `login` first.
 
 ## [Unreleased]
+
+## [0.6.8] - 2026-12-12
 
 ## [0.5.29]
 
