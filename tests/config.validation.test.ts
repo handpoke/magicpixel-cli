@@ -112,6 +112,40 @@ describe('loadState corrupt-quarantine recovery', () => {
     expect(state.synced?.['evil/evil']?.sourceRel).toBeUndefined();
   });
 
+  it('re-reads a state.json that is being written instead of quarantining it', async () => {
+    const sPath = statePath(dir);
+    const whole = JSON.stringify({ lastSync: '2026-12-12T00:00:00.000Z' });
+    const quarantined = async () => (await readdir(join(dir, '.magicpixel'))).filter((n) => n.startsWith('state.json.corrupt-')).length;
+    const before = await quarantined();
+    await writeFile(sPath, whole.slice(0, 10), 'utf8');
+    const finish = new Promise<void>((r) => setTimeout(() => { writeFile(sPath, whole, 'utf8').then(() => r()); }, 20));
+    const state = await loadState(dir);
+    await finish;
+    expect(state.lastSync).toBe('2026-12-12T00:00:00.000Z');
+    expect(await quarantined()).toBe(before);
+  });
+
+  it('saveState replaces state.json whole and leaves no staging file', async () => {
+    const sPath = statePath(dir);
+    await writeFile(sPath, '{"lastSync":"old"}', 'utf8');
+    const big = { synced: Object.fromEntries(Array.from({ length: 5000 }, (_, i) => [`k/${i}`, { assetId: `a${i}`, layerIdx: 0, sha256: 'ab'.repeat(32) }])) };
+    const reads: string[] = [];
+    let done = false;
+    const reader = (async () => {
+      while (!done) {
+        try { reads.push(await readFile(sPath, 'utf8')); } catch { /* between unlink and rename on some FS */ }
+        await new Promise((r) => setImmediate(r));
+      }
+    })();
+    await saveState(big as never, dir);
+    done = true;
+    await reader;
+    for (const raw of reads) expect(() => JSON.parse(raw)).not.toThrow();
+    expect(Object.keys((await loadState(dir)).synced ?? {})).toHaveLength(5000);
+    const siblings = await readdir(join(dir, '.magicpixel'));
+    expect(siblings.filter((n) => n.endsWith('.tmp'))).toEqual([]);
+  });
+
   it('saveState writes directly without creating state.json tmp files', async () => {
     const sPath = statePath(dir);
     await saveState({ lastSync: '2026-06-02T00:00:00.000Z', assets: { a: 'cards/tree' } }, dir);

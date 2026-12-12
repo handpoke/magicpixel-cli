@@ -8,6 +8,9 @@ import { join } from 'node:path';
  */
 const TMP_SUFFIX_RE = /\.\d+\.[0-9a-f]{16}\.tmp$/;
 
+/** A state.json save's staging file (`stateTmpPath` in config.ts). */
+const STATE_TMP_RE = /^\.state\.json\.\d+\.\d+\.tmp$/;
+
 /**
  * Stale-tmp age threshold. Any tmp file modified within this window could
  * still belong to a concurrent writer (another CLI process, or an in-flight
@@ -48,7 +51,7 @@ export async function sweepTmpFiles(
       continue;
     }
     if (!ent.isFile()) continue;
-    if (!TMP_SUFFIX_RE.test(ent.name)) continue;
+    if (!TMP_SUFFIX_RE.test(ent.name) && !STATE_TMP_RE.test(ent.name)) continue;
     try {
       const st = await stat(full);
       if (now - st.mtimeMs < minAgeMs) continue;

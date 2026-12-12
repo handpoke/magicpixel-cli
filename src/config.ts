@@ -1,4 +1,4 @@
-import { readFile, mkdir, rename, writeFile, chmod } from 'node:fs/promises';
+import { readFile, mkdir, rename, writeFile, chmod, unlink } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { assertSafeOutDir, MAX_GLOB_LEN, sanitizeSourceRel, validateEndpointUrl } from './util/security.js';
@@ -323,36 +323,52 @@ export async function saveConfig(
   }
 }
 
+/** Pauses before re-reading a state.json that did not parse (see loadState). */
+const STATE_REREAD_DELAYS_MS = [50, 200, 500];
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
 export async function loadState(cwd: string = process.cwd()): Promise<SyncState> {
   const path = statePath(cwd);
   if (!existsSync(path)) return {};
-  let raw: string;
-  try {
-    raw = await readFile(path, 'utf8');
-  } catch {
-    return {};
-  }
-  try {
-    return scrubLoadedState(JSON.parse(raw) as SyncState);
-  } catch (e) {
-    // Corrupt state file (truncated by a crash, hand-edited, disk full, etc.)
-    // Quarantine it so the user can recover/inspect, then fall back to a full
-    // re-sync rather than wedging every future run with a parse error.
-    const quarantine = `${path}.corrupt-${Date.now()}`;
+  let lastError: Error | undefined;
+  // A file that does not parse may be one another CLI process (a `sync
+  // --watch` beside a one-off command, or a CLI older than 0.6.8 that wrote
+  // state in place) is writing right now: read it again a few times before
+  // calling it corrupt, because quarantining a half-read file threw away the
+  // state of ~18k sprites and forced a full sync while the writer went on to
+  // finish it under the quarantine name.
+  for (let attempt = 0; attempt <= STATE_REREAD_DELAYS_MS.length; attempt++) {
+    if (attempt > 0) await sleep(STATE_REREAD_DELAYS_MS[attempt - 1]!);
+    let raw: string;
     try {
-      await rename(path, quarantine);
-      console.warn(
-        `[magicpixel] state.json was corrupt (${(e as Error).message}). ` +
-          `Moved to ${quarantine} and falling back to a full sync.`,
-      );
+      raw = await readFile(path, 'utf8');
     } catch {
-      console.warn(
-        `[magicpixel] state.json was corrupt (${(e as Error).message}); ` +
-          `falling back to a full sync.`,
-      );
+      return {};
     }
-    return {};
+    try {
+      return scrubLoadedState(JSON.parse(raw) as SyncState);
+    } catch (e) {
+      lastError = e as Error;
+    }
   }
+  // Corrupt state file (truncated by a crash, hand-edited, disk full, etc.)
+  // Quarantine it so the user can recover/inspect, then fall back to a full
+  // re-sync rather than wedging every future run with a parse error.
+  const quarantine = `${path}.corrupt-${Date.now()}`;
+  try {
+    await rename(path, quarantine);
+    console.warn(
+      `[magicpixel] state.json was corrupt (${lastError?.message}). ` +
+        `Moved to ${quarantine} and falling back to a full sync.`,
+    );
+  } catch {
+    console.warn(
+      `[magicpixel] state.json was corrupt (${lastError?.message}); ` +
+        `falling back to a full sync.`,
+    );
+  }
+  return {};
 }
 
 /** Drop untrusted persisted sourceRel so a hand-edited state.json cannot leak into later saves. */
@@ -373,6 +389,20 @@ function scrubLoadedState(state: SyncState): SyncState {
   return { ...state, synced: next };
 }
 
+let stateTmpSeq = 0;
+
+/**
+ * Staging name for a state.json save: hidden (leading dot), so Vite's chokidar
+ * collapses the add/rename pair and editors don't list it, and unique per
+ * process and save, so two saves never share one.
+ */
+export function stateTmpPath(path: string): string {
+  return resolve(dirname(path), `.state.json.${process.pid}.${++stateTmpSeq}.tmp`);
+}
+
+/** Matches `stateTmpPath` names, for the tmp janitor. */
+export const STATE_TMP_RE = /^\.state\.json\.\d+\.\d+\.tmp$/;
+
 export async function saveState(
   state: SyncState,
   cwd: string = process.cwd(),
@@ -380,17 +410,29 @@ export async function saveState(
   const path = statePath(cwd);
   try {
     await mkdir(dirname(path), { recursive: true });
-    // state.json is saved on every watch tick, so it must not use a visible
-    // stage-and-rename tmp path (`state.json.<pid>.<hex>.tmp`) that churns in
-    // VS Code / Vite file watchers. A torn state write is recoverable: loadState
-    // quarantines corrupt JSON and the next sync re-derives state from disk +
-    // manifest, so direct writeFile is the safer UX trade-off here. Keep
-    // atomicWrite for durable config/credentials/index writers.
-    await writeFile(path, JSON.stringify(state, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+    const contents = JSON.stringify(state, null, 2) + '\n';
+    // Stage and rename, so a reader (another CLI process) only ever sees a
+    // whole file: state.json is several MB in a large game and is saved on
+    // every watch tick, and a direct writeFile left it half written long
+    // enough for another process to quarantine it as corrupt.
+    const tmp = stateTmpPath(path);
     try {
-      await chmod(path, 0o600);
-    } catch {
-      // Windows / read-only FS — ignore. The contents are non-secret sync state.
+      await writeFile(tmp, contents, { encoding: 'utf8', mode: 0o600 });
+      try {
+        await chmod(tmp, 0o600);
+      } catch {
+        // Windows / read-only FS — ignore. The contents are non-secret sync state.
+      }
+      await renameWithRetry(tmp, path);
+    } catch (e) {
+      try { await unlink(tmp); } catch { /* already gone */ }
+      // Windows refuses to rename over a file another process has open; a
+      // direct write there is what every CLI before 0.6.8 did.
+      if (isRenameBusy(e)) {
+        await writeFile(path, contents, { encoding: 'utf8', mode: 0o600 });
+      } else {
+        throw e;
+      }
     }
   } catch (e) {
     throw friendlyFsError(e, {
@@ -398,6 +440,23 @@ export async function saveState(
       path,
       hint: 'state.json tracks what was last synced — without it the next run re-downloads everything.',
     });
+  }
+}
+
+function isRenameBusy(e: unknown): boolean {
+  const code = (e as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'EPERM' || code === 'EBUSY' || code === 'EACCES';
+}
+
+async function renameWithRetry(from: string, to: string): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(from, to);
+      return;
+    } catch (e) {
+      if (!isRenameBusy(e) || attempt >= 3) throw e;
+      await sleep(50 * (attempt + 1));
+    }
   }
 }
 

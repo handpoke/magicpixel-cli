@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 - Unity: an artboard's 9-slice guides from MagicPixel become the sprite's border in its `.meta` (with a Full Rect mesh, so Tiled draw mode works). Only those two lines change; pivot, pixels per unit and every other importer setting stay, and a sprite whose artboard has no guides is never touched.
 
+### Fixed
+- `.magicpixel/state.json` is never seen half written: it is saved under a hidden staging name and renamed into place, and a file that does not parse is read again a few times before it is set aside as corrupt. A one-off command run beside `sync --watch` used to catch the watcher mid-save, set the whole state aside and start a full sync of every sprite.
+
 ## [0.6.7] - 2026-11-18
 
 ### Fixed
