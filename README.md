@@ -2,7 +2,7 @@
 
 Sync your [MagicPixel](https://magicpixel.art) pixel-art assets to your local project as flattened PNGs. Zero runtime — just files on disk that your bundler picks up.
 
-MagicPixel is an [AI pixel art generator](https://magicpixel.art) for game developers: generate new pixel art, reskin and remix the assets you already have, and finish them in a full browser editor — then pull them straight into your repo with this CLI. It also exposes a [Model Context Protocol server](https://magicpixel.art/guides/connect) so Claude, ChatGPT, and Cursor can generate assets for you, and a [Vite plugin](https://www.npmjs.com/package/@magicpixelart/vite) that syncs on save with no second terminal.
+MagicPixel is a pixel art studio for game developers: a full browser editor, an [AI pixel art generator](https://magicpixel.art) that makes new art or reskins and remixes the assets you already have, styles that keep a whole game's art matching, [animation](https://magicpixel.art/features/animate) (an idle, a walk, an attack or a move you describe, on the sprite's own pixels) and [200 free particle effects](https://magicpixel.art/particles). This CLI keeps that art in sync with your game's files. It also exposes a [Model Context Protocol server](https://magicpixel.art/guides/connect) so Claude, ChatGPT, and Cursor can generate assets for you, and a [Vite plugin](https://www.npmjs.com/package/@magicpixelart/vite) that syncs on save with no second terminal.
 
 ## Install
 
@@ -40,7 +40,7 @@ When it finishes:
 npm run magicpixel:watch        # keeps sprites fresh while you edit them in MagicPixel
 ```
 
-Production keys are prefixed `mp_live_`; sandbox keys (used internally for tests) are `mp_test_` and accepted the same way.
+API keys start with `mp_live_`.
 
 ### Where your key lives
 
@@ -78,8 +78,8 @@ Before shipping or onboarding a teammate, run through:
 2. **`magicpixel repair --dry-run`** — review what a recovery would touch; nothing destructive should be flagged.
 3. **`magicpixel sync --full --dry-run`** — confirms the plan matches expectations (no surprise orphans/renames).
 4. **Watcher exit codes** — `sync --watch` exits `2` after 5 consecutive auth failures so your process supervisor (Vite plugin, systemd, pm2) can detect a revoked key. Make sure your supervisor surfaces non-zero exits.
-5. **`X-Request-Id` correlation** — every API response carries a request id. Friendly errors append `(request id: …)`; paste it in support threads and we can grep the edge logs in one shot.
-6. **Telemetry opt-out** — unexpected CLI failures (5xx + uncaught exceptions) are reported to `/admin/errors` so we can spot mass breakage without a support ping. Set `MAGICPIXEL_TELEMETRY=0` to disable; the full contract (what's filtered, what's sent, where) is in the [Telemetry](#telemetry) section below.
+5. **`X-Request-Id` correlation** — every API response carries a request id. Friendly errors append `(request id: …)`; include it when you contact support so we can find the failed call.
+6. **Telemetry opt-out** — unexpected CLI failures (5xx + uncaught exceptions) are reported to MagicPixel so we can spot breakage without a support ping. Set `MAGICPIXEL_TELEMETRY=0` to disable; the full contract (what's filtered, what's sent, where) is in the [Telemetry](#telemetry) section below.
 
 
 ## Typed asset index (default on)
@@ -165,7 +165,7 @@ Only that folder is pushed, pulled, or pruned. Every other file stays exactly as
 To leave game files on disk but out of your library, add them to `exclude` in `magicpixel.json`:
 
 ```json
-{ "exclude": [".SpineRaw/rabbit_nft/**"] }
+{ "exclude": [".SpineRaw/old_skins/**"] }
 ```
 
 Sync prints how many PNGs your `exclude` rules skipped, so a forgotten rule is easy to spot. In full Unity projects sync scans `Assets/` plus sprite dot-folders at the project root (like `.SpineRaw`).
@@ -174,7 +174,7 @@ Excluded files are never uploaded, even when `connect` is `**`, and the CLI neve
 
 ## Monorepos (several Unity projects)
 
-Keep **one** MagicPixel setup at the root of a repo that holds several game folders (e.g. `kr-core/`, `kr-remote-bundles/`):
+Keep **one** MagicPixel setup at the root of a repo that holds several game folders (e.g. `core/`, `remote-bundles/`):
 
 ```sh
 cd my-monorepo
@@ -184,23 +184,29 @@ npx @magicpixelart/cli@latest start      # or: magicpixel consolidate
 - Every game folder is scanned, including hidden folders such as `.SpineRaw` (never `.git`, `Library`, `Temp`).
 - Sprite names stay the same as when each folder synced on its own — nothing re-uploads.
 - Old per-folder setups are merged, backed up to `.magicpixel/backup/`, and removed; stray copies of game files are deleted.
-- Run any command from a game folder and it uses the root setup. Folder names you type are read from where you are: `sync --only Runtime` inside `kr-core` means `kr-core/Runtime`.
-- Add a folder later with `magicpixel connect "kr-puzzle/**"`.
+- Run any command from a game folder and it uses the root setup. Folder names you type are read from where you are: `sync --only Runtime` inside `core` means `core/Runtime`.
+- Add a folder later with `magicpixel connect "puzzle/**"`.
 
 ## Spine rigs (animated preview)
 
 `sync` (and `start`) look for Spine skeleton exports (`.json`, Spine 4.3) anywhere in your game folders — also in folders that aren't synced, like packed `RemoteBundleAssets` — and match them to synced folders by part file name (a `head_front` attachment ↔ `head_front.png`):
 
 ```
-⬆️ Spine rig rabbit (front, side, back) → rabbit/ (509 skins), parts fallback rabbit-pixel/
+⬆️ Spine rig hero (front, side, back) → hero/ (40 skins), parts fallback hero-parts/
 ```
 
-- Skeletons in one directory that share parts (`rabbit_front/side/back.json`) become one rig with a view each.
+- Skeletons in one directory that share parts (`hero_front/side/back.json`) become one rig with a view each.
 - A folder whose PNGs are mostly the rig's parts is a skin; when several skins sit side by side the rig is attached to their parent, so every skin gets the preview.
-- The folder outside it holding most parts (`rabbit-pixel/`) fills in parts a skin lacks.
+- The folder outside it holding most parts (`hero-parts/`) fills in parts a skin lacks.
 - Only changed rigs are uploaded (hash kept in `.magicpixel/state.json`). A failed upload only warns; sync carries on.
 
 Run `magicpixel spine --dry-run` to see what would be attached.
+
+## Animations, particle effects and 9-slice
+
+- **Animations** sync as one PNG per artboard: the frame that was showing when it was saved. For the whole animation, use the editor's Export (sprite sheet ZIP with JSON frame tags, GIF, APNG, WebP, or numbered PNG frames).
+- **Particle effects** play in the editor and export there as frames, a sheet or a GIF.
+- **9-slice (Unity):** an artboard with 9-slice guides writes them as the sprite's border in its `.meta`, with a Full Rect mesh so the Tiled draw mode works. Only those two lines of an existing `.meta` change; pivot, pixels per unit and every other importer setting stay, and a sprite without guides is never touched.
 
 ## Plain output
 
@@ -289,14 +295,19 @@ at a non-canonical host.
 ## What v1 does NOT do
 
 - Layer JSON sync (PNG only)
+- Animation frames or sheets (one PNG per artboard; export animations from the editor)
 - A runtime JS SDK (your bundler already handles PNG imports)
 - Cross-user asset sharing
 
 ## More about MagicPixel
 
 - [AI pixel art generator](https://magicpixel.art) — generate new pixel art, and reskin or remix the assets you already have.
-- [Pixel art editor](https://magicpixel.art/pixel-art-editor) — palette remapping, components, pixel-accurate cleanup, and animation frames.
-- [Generating game sprites with AI](https://magicpixel.art/guides/generating-sprites) — the workflow for game-ready assets.
+- [Pixel art editor](https://magicpixel.art/pixel-art-editor) — layers, palettes, components, pixel-accurate cleanup and a timeline for animation.
+- [AI sprite generator](https://magicpixel.art/sprite-generator) — characters, items and props for your game.
+- [Animate pixel art](https://magicpixel.art/features/animate) — idle, walk, attack or a move you describe, and sprite sheet export.
+- [Particle effects](https://magicpixel.art/particles) — 200 free pixel art effects for games, in any palette.
+- [Styles](https://magicpixel.art/styles) — keep every asset in one matching look.
+- [Syncing with your game](https://magicpixel.art/guides/sync) — how sync works with Unity, Godot, GameMaker and web projects.
 - [Editing AI pixel art](https://magicpixel.art/guides/editing-ai-art) — cleaning up and iterating on generated sprites.
 - [Connect an AI agent over MCP](https://magicpixel.art/guides/connect) — Claude, ChatGPT, and Cursor.
 

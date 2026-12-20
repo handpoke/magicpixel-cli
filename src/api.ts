@@ -463,14 +463,14 @@ export async function fetchManifestSnapshot(
     if (nextCursor === cursor) {
       throw new Error(
         `manifest: server returned a repeating cursor — possible server cursor loop.\n` +
-          `  Fix: re-run with --full, or report at https://github.com/magicpixel/cli/issues.`,
+          `  Fix: re-run with --full, or report at https://github.com/handpoke/magicpixel-cli/issues.`,
       );
     }
     cursor = nextCursor;
   }
   throw new Error(
     `manifest: pagination exceeded ${MAX_PAGES} pages — possible server cursor loop.\n` +
-      `  Fix: re-run with --full, or report at https://github.com/magicpixel/cli/issues.`,
+      `  Fix: re-run with --full, or report at https://github.com/handpoke/magicpixel-cli/issues.`,
   );
 }
 
