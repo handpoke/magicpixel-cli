@@ -2,7 +2,7 @@
 
 Sync your [MagicPixel](https://magicpixel.art) pixel-art assets to your local project as flattened PNGs. Zero runtime — just files on disk that your bundler picks up.
 
-MagicPixel is a pixel art studio for game developers: a full browser editor, an [AI pixel art generator](https://magicpixel.art) that makes new art or reskins and remixes the assets you already have, styles that keep a whole game's art matching, [animation](https://magicpixel.art/features/animate) (an idle, a walk, an attack or a move you describe, on the sprite's own pixels) and [200 free particle effects](https://magicpixel.art/particles). This CLI keeps that art in sync with your game's files. It also exposes a [Model Context Protocol server](https://magicpixel.art/guides/connect) so Claude, ChatGPT, and Cursor can generate assets for you, and a [Vite plugin](https://www.npmjs.com/package/@magicpixelart/vite) that syncs on save with no second terminal.
+MagicPixel is a pixel art studio for game developers: a full browser editor, an [AI pixel art generator](https://magicpixel.art) that makes new art or reskins and remixes the assets you already have, styles that keep a whole game's art matching, [animation](https://magicpixel.art/features/animate) (an idle, a walk, an attack or a move you describe, on the sprite's own pixels) and [200 free particle effects](https://magicpixel.art/particles). This CLI keeps that art in sync with your game's files. It also exposes a [Model Context Protocol server](https://magicpixel.art/guides/connect) so Claude, ChatGPT, and Grok Build can generate assets for you, and a [Vite plugin](https://www.npmjs.com/package/@magicpixelart/vite) that syncs on save with no second terminal.
 
 ## Install
 
@@ -309,7 +309,7 @@ at a non-canonical host.
 - [Styles](https://magicpixel.art/styles) — keep every asset in one matching look.
 - [Syncing with your game](https://magicpixel.art/guides/sync) — how sync works with Unity, Godot, GameMaker and web projects.
 - [Editing AI pixel art](https://magicpixel.art/guides/editing-ai-art) — cleaning up and iterating on generated sprites.
-- [Connect an AI agent over MCP](https://magicpixel.art/guides/connect) — Claude, ChatGPT, and Cursor.
+- [Connect an AI agent over MCP](https://magicpixel.art/guides/connect) — Claude, ChatGPT, and Grok Build.
 
 ## License
 

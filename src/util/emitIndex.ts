@@ -134,7 +134,7 @@ export async function emitTypedIndex(
 // (atomicWrite extracted to util/atomicWrite.ts and shared across writers.)
 
 /**
- * Ensure an `AGENTS.md` at the repo root nudges AI tools (Lovable, Cursor,
+ * Ensure an `AGENTS.md` at the repo root nudges AI tools (Lovable, Grok Build,
  * Claude Code, …) toward the typed index. Idempotent:
  *
  *   - If no `AGENTS.md` exists, write a short standalone one.
