@@ -1,7 +1,7 @@
 import kleur from 'kleur';
 import { canRedraw, card, isPlain, fitLine, formatDuration, icon, progressBar, spinner as makeSpinner, ui } from '../util/ui.js';
 import type { Ora } from 'ora';
-import { mkdir, unlink, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
 
@@ -16,14 +16,14 @@ import { assertPathInsideRoot, assertSafeIoPath } from '../util/security.js';
 import { detectProjectKind, isEngineKind } from '../util/framework.js';
 import { describeExcluded, indexGamePngs, matchConnectGlobs, countingSpritesText, type GameIndex, type ScanProgress } from '../util/gameScan.js';
 import { aliasCollisionKeys, collectSourceRelMap, isPathInside, syncDiskPathFromKey } from '../util/syncPath.js';
-import { DEFAULT_UNITY_PPU, writeMissingUnityMetas, writeUnitySpriteBorders } from '../util/unityMeta.js';
+import { DEFAULT_UNITY_PPU, moveUnityMetas, writeMissingUnityMetas, writeUnitySpriteBorders } from '../util/unityMeta.js';
 import { filterUnityManifest, isWorkingSetEntry, partitionWithheldEntries, shouldPruneDeselectedEntry, workingSetPullKeys } from '../util/unityFilter.js';
 import { selectFullSyncOrphans } from '../util/prunePolicy.js';
 import { runTmpJanitor } from '../util/tmpJanitor.js';
 import { friendlyFsError } from '../util/errors.js';
 import { maxIsoTimestamp } from '../util/iso.js';
 import { formatBytes } from '../util/format.js';
-import { computePreviousKeyOrphans } from '../util/previousKeyOrphans.js';
+import { computePreviousKeyOrphans, findRenames, onePerOldKey, type KeyRename } from '../util/previousKeyOrphans.js';
 import { cmd } from '../util/invoke.js';
 import { formatSlowTickLine, formatWatchSpriteLine, SLOW_TICK_HEARTBEAT_MS } from '../util/watchCopy.js';
 import { canSkipWithoutHashing, decidePull, hasNewExplicitRelease } from '../util/pullDecision.js';
@@ -86,18 +86,12 @@ interface SyncOpts {
   here?: boolean;
 }
 
-interface RenameInfo {
-  id: string;
-  oldKey: string;
-  newKey: string;
-}
-
 interface SyncResult {
   added: string[];
   modified: string[];
   unchanged: number;
   removed: string[];
-  renamed: RenameInfo[];
+  renamed: KeyRename[];
   failed: number;
   bytesIn: number;
   bytesSaved: number;
@@ -126,19 +120,6 @@ interface SyncResult {
 export function pushWasActive(pushed: PushSummary | null | undefined): boolean {
   if (!pushed) return false;
   return pushed.created > 0 || pushed.updated > 0 || pushed.imported > 0;
-}
-
-/**
- * Two consumers need the local PNG listing: the full-sync orphan sweep (no
- * `since`) and the sha-based rename fallback (incremental, and only when
- * something is download-bound). On an idle incremental tick — the common case
- * now that unchanged manifests come back as a bodyless 304 — neither runs, so
- * walking the whole output tree would be pure waste.
- *
- * Full syncs must ALWAYS walk: skipping there would silently disable pruning.
- */
-export function needsLocalPngWalk(since: string | undefined, toDownloadCount: number): boolean {
-  return !since || toDownloadCount > 0;
 }
 
 export async function syncCommand(opts: SyncOpts, reuse: { gameIndex?: GameIndex } = {}): Promise<void> {
@@ -866,6 +847,13 @@ async function runOnce(opts: SyncOpts, runOpts: RunOpts = {}): Promise<SyncResul
   }
   const workingSet = workingSetPullKeys(sourceByKey, state.synced);
 
+  // The document whose file stands at a name: the one that has the name in this
+  // manifest, else (an incremental manifest lists only what changed) the one
+  // the file was last written for.
+  const docByKey = new Map(manifest.map((e) => [e.key, e.asset_id]));
+  const holderOf = (key: string): string | undefined =>
+    docByKey.get(key) ?? state.synced?.[key]?.assetId;
+
   // Files whose artboard is no longer selected. Deleted even in
   // incremental mode: un-checking the box in the editor must actually remove
   // the sprite from the game project, not leave a stale copy behind.
@@ -921,14 +909,7 @@ async function runOnce(opts: SyncOpts, runOpts: RunOpts = {}): Promise<SyncResul
     }
   }
 
-  // Detect renames: same id, different key vs prior snapshot.
-  const renamed: RenameInfo[] = [];
-  for (const entry of manifest) {
-    const prevKey = previousAssets[entry.id];
-    if (prevKey && prevKey !== entry.key) {
-      renamed.push({ id: entry.id, oldKey: prevKey, newKey: entry.key });
-    }
-  }
+  let renamed = findRenames({ manifest, previousAssets, docByKey, holderOf });
 
   for (const r of renamed) {
     const rel = sourceByKey.get(r.oldKey);
@@ -1082,9 +1063,8 @@ async function runOnce(opts: SyncOpts, runOpts: RunOpts = {}): Promise<SyncResul
     }
   }
 
-  const localPngs = needsLocalPngWalk(since, toDownload.length)
-    ? await walkOutDirPngs(config.outDir)
-    : [];
+  // Only a full pass has the whole library to compare the disk with.
+  const localPngs = since ? [] : await walkOutDirPngs(config.outDir);
 
   // Every key we have ever synced, indexed by the disk path it maps to. Used
   // both for orphan tracking and to look up a prune candidate's edit baseline.
@@ -1117,67 +1097,31 @@ async function runOnce(opts: SyncOpts, runOpts: RunOpts = {}): Promise<SyncResul
 
   }
 
-  // Heuristic-rename fallback for incremental mode.
-  //
-  // If `state.json` was lost or got out of sync (rare, but the 0.5.x leak of
-  // `state.json.<pid>.<hex>.tmp` files proved it happens in practice — see
-  // CHANGELOG 0.5.1), `previousAssets` won't have the mapping needed to mark
-  // a renamed artboard. The old `<oldSlug>.png` then lingers forever next to
-  // the new `<newSlug>.png` because incremental mode skips the full orphan
-  // sweep.
-  //
-  // Bridge that gap: for every download-bound entry, look for a stranded
-  // local PNG (path not in this manifest) whose sha256 matches the entry's.
-  // Same bytes + manifest no longer references that path = same artboard,
-  // renamed. We add the stranded path to `renameStalePaths` and record a
-  // RenameInfo so the CLI prints the migration hint.
-  if (since && toDownload.length > 0) {
-    const strandedBySha = new Map<string, string>();
-    for (const local of localPngs) {
-      if (remoteDiskPaths.has(local.abs)) continue;
-      const sha = await fileSha256(local.abs);
-      if (sha) strandedBySha.set(sha, local.abs);
-    }
-    if (strandedBySha.size > 0) {
-      const outRoot = resolve(process.cwd(), config.outDir);
-      const seenRenameIds = new Set(renamed.map((r) => r.id));
-      for (const entry of toDownload) {
-        if (!entry.sha256) continue;
-        if (seenRenameIds.has(entry.id)) continue;
-        const strandedPath = strandedBySha.get(entry.sha256);
-        if (!strandedPath) continue;
-        // Derive the disk key from the stranded path so the rename hint reads
-        // naturally (`cards/artboard-1 → cards/tree`).
-        const rel = relative(outRoot, strandedPath).replace(/\\/g, '/');
-        const oldKey = rel.endsWith('.png') ? rel.slice(0, -4) : rel;
-        renamed.push({ id: entry.id, oldKey, newKey: entry.key });
-        seenRenameIds.add(entry.id);
-      }
-    }
-  }
-
   // Stale paths from detected renames (always pruned, even in incremental mode —
   // otherwise the old PNG silently lingers next to the renamed copy).
   const outRoot = resolve(process.cwd(), config.outDir);
-  const renameStalePaths = renamed
-    .map((r) => {
-      try {
-        return pathForKey(r.oldKey);
-      } catch {
-        return '';
-      }
-    })
-    .filter((p) => p && existsSync(p) && isPathInside(p, outRoot));
+  const oldPathOf = (r: KeyRename): string | null => {
+    try {
+      return pathForKey(r.oldKey);
+    } catch {
+      return null;
+    }
+  };
   // Every prune candidate goes through `addOrphan`, so no source can bypass the
   // local-edit guard applied below. De-duplicates vs the full-sync orphan list.
   const orphanSet = new Set(orphans);
   const addOrphan = (p: string) => {
     // Withheld documents are held whole: no prune source may touch them.
     if (withheldDirs.has(dirname(p))) return;
+    // An old name can be another sprite's by now.
+    if (remoteDiskPaths.has(p)) return;
     if (existsSync(p) && isPathInside(p, outRoot)) orphanSet.add(p);
   };
 
-  for (const p of renameStalePaths) addOrphan(p);
+  for (const r of renamed) {
+    const p = oldPathOf(r);
+    if (p) addOrphan(p);
+  }
   // Deselected artboards: their PNG (and Unity .meta) leaves the game project
   // on the next sync, incremental or not. Working-set originals
   // are never in this list.
@@ -1194,13 +1138,10 @@ async function runOnce(opts: SyncOpts, runOpts: RunOpts = {}): Promise<SyncResul
     remoteDiskPaths,
     resolveDiskPath: (key) => pathForKey(key),
     fileExists: existsSync,
+    holderOf,
   });
   for (const p of prevKeyResult.orphanPaths) addOrphan(p);
-  for (const r of prevKeyResult.renames) {
-    if (!renamed.some((x) => x.id === r.id && x.oldKey === r.oldKey)) {
-      renamed.push(r);
-    }
-  }
+  renamed = onePerOldKey([...renamed, ...prevKeyResult.renames]);
 
   // Cloud-side removals (document trashed, or converted into a component
   // master). These rows leave the manifest entirely, so an incremental run has
@@ -1247,55 +1188,12 @@ async function runOnce(opts: SyncOpts, runOpts: RunOpts = {}): Promise<SyncResul
   }
   conflicts.push(...keptFromPrune);
 
-
-  // Legacy-suffix folder sweep — always runs, even in incremental mode.
-  //
-  // Background: server-side slug uniqueness rules have changed over time
-  // (e.g. per-user → per-project). A doc that used to live under
-  // `outDir/cards-2/` may now report slug `cards` in the manifest. If the
-  // CLI's prior snapshot doesn't have the old id→key mapping (fresh clone,
-  // CI runner, snapshot wipe), rename detection finds nothing and the stale
-  // folder lingers next to the current one, breaking the user's imports of
-  // `@/assets/.../cards-2/...`.
-  //
-  // We detect this by looking for top-level disk folders whose name matches
-  // `<currentSlug>-<n>` for any slug currently in the manifest. Those are
-  // unambiguously legacy suffix collisions. We prune the whole folder
-  // (when --prune is on) and surface a clear "update your imports" notice
-  // so the user knows their source code references must be migrated.
-  // Build the "known top-level slugs" set from BOTH the current manifest AND
-  // the prior id→key snapshot. In incremental (`--watch`) mode the manifest
-  // only contains rows changed since `lastSync`, so a user with two
-  // legitimate sibling slugs (`tiles/` + `tiles-2/`) would lose `tiles-2/`
-  // the moment only `tiles` appeared in a delta. Pulling from
-  // `previousAssets` (the persisted full snapshot) closes that hole.
-  const knownFolderSlugs = new Set<string>();
-  for (const e of manifest) {
-    if (e.folder) knownFolderSlugs.add(e.folder.split('/')[0]);
-  }
-  // Withheld docs are absent from `manifest` — without their slugs a sibling
-  // folder like `tiles-2/` would read as a legacy suffix collision.
-  for (const e of withheldEntries) {
-    if (e.folder) knownFolderSlugs.add(e.folder.split('/')[0]);
-  }
-  for (const key of Object.values(previousAssets)) {
-    const top = key.split('/')[0];
-
-    if (top) knownFolderSlugs.add(top);
-  }
-  const legacyFolders = (await findLegacySuffixFolders(config.outDir, knownFolderSlugs))
-    .filter((lf) => !scope || pathInScope(scope, lf.abs)); // --only: hands off elsewhere
-
   if (verbose) {
     console.log();
     console.log(kleur.bold('Plan:'));
     console.log(`  ${kleur.green('+')} download ${toDownload.length}`);
     console.log(`  ${kleur.dim('=')} unchanged ${unchanged}${bytesSaved ? kleur.dim(` (~${formatBytes(bytesSaved)} saved)`) : ''}`);
     if (renamed.length) console.log(`  ${kleur.cyan('↪')} renamed ${renamed.length}`);
-    if (legacyFolders.length) {
-      const verb = shouldPrune ? kleur.red('delete') : kleur.yellow('keep');
-      console.log(`  ${verb} ${legacyFolders.length} legacy slug folder${legacyFolders.length === 1 ? '' : 's'}`);
-    }
     if (since && !renamed.length) {
       console.log(`  ${kleur.dim('orphan check skipped (incremental — use --full)')}`);
     } else if (orphans.length > 0) {
@@ -1319,7 +1217,6 @@ async function runOnce(opts: SyncOpts, runOpts: RunOpts = {}): Promise<SyncResul
       console.log(ui.dryRun());
       if (renamed.length > 0) printRenames(renamed, { withHints: false });
       if (orphans.length > 0) printOrphans(orphans);
-      if (legacyFolders.length > 0) printLegacyFolders(legacyFolders);
     }
     return {
       added: [],
@@ -1432,6 +1329,14 @@ async function runOnce(opts: SyncOpts, runOpts: RunOpts = {}): Promise<SyncResul
     ),
   );
   const downloaded = result.added.length + result.modified.length;
+  // A renamed sprite whose new file did not arrive keeps its old one, `.meta`
+  // and record included, and the next sync finds the rename again.
+  const waiting = renamed.filter((r) => failedDownloadKeys.has(r.newKey));
+  if (waiting.length > 0) {
+    renamed = result.renamed = renamed.filter((r) => !failedDownloadKeys.has(r.newKey));
+    const kept = new Set(waiting.map(oldPathOf));
+    orphans = orphans.filter((p) => !kept.has(p));
+  }
   if (progress) {
     if (runOpts.watchMode) {
       progress.stop();
@@ -1447,6 +1352,15 @@ async function runOnce(opts: SyncOpts, runOpts: RunOpts = {}): Promise<SyncResul
   // parity with the in-app "Sync to Unity" button. Only missing sidecars are
   // written, so importer settings the user tweaked in Unity are preserved.
   if (projectKind === 'Unity') {
+    const leaving = new Set(shouldPrune ? orphans : []);
+    await moveUnityMetas(
+      renamed.flatMap((r) => {
+        const from = oldPathOf(r);
+        if (!from || sourceByKey.has(r.newKey)) return [];
+        // An old PNG that stays (`--no-prune`, a local edit) keeps its own.
+        return leaving.has(from) || remoteDiskPaths.has(from) ? [{ from, to: pathForKey(r.newKey) }] : [];
+      }),
+    );
     const meta = await writeMissingUnityMetas(
       manifest
         .filter((entry) => !sourceByKey.has(entry.key))
@@ -1508,43 +1422,13 @@ async function runOnce(opts: SyncOpts, runOpts: RunOpts = {}): Promise<SyncResul
     printOrphans(orphans);
   }
 
-  // Legacy-suffix folder sweep. Runs in BOTH full and incremental mode so a
-  // user who is hot off a server-side slug rule change recovers without
-  // having to remember `--full`. Folders are deleted whole (children
-  // included) because every PNG inside is, by definition, stale; their
-  // canonical copies live under the de-suffixed folder we just downloaded.
-  if (shouldPrune && legacyFolders.length > 0) {
-    const outRoot = resolve(process.cwd(), config.outDir);
-    for (const lf of legacyFolders) {
-      assertPathInsideRoot(lf.abs, outRoot, 'outDir');
-      try {
-        await rm(lf.abs, { recursive: true, force: true });
-        // Push a synthetic key so the watch loop's changedCount picks this up
-        // (otherwise a tick that ONLY swept legacy folders reports "no changes").
-        result.removed.push(`${lf.legacyName}/ (legacy)`);
-        if (verbose) {
-          console.log(
-            `  ${kleur.red('-')} ${relative(process.cwd(), lf.abs)} ${kleur.dim(`(legacy slug — now ${lf.currentSlug}/)`)}`,
-          );
-        }
-      } catch (e) {
-        if (verbose) console.log(`  ${icon('warn')} failed to remove legacy folder ${relative(process.cwd(), lf.abs)}: ${(e as Error).message}`);
-      }
-    }
-    // Always surface the import-update notice — even in --quiet/watch mode
-    // — because user source code now references paths that no longer exist.
-    printLegacyFolders(legacyFolders);
-  } else if (verbose && legacyFolders.length > 0) {
-    printLegacyFolders(legacyFolders);
-  }
-
   // Always persist the id → key snapshot so rename detection survives even
   // when `emitIndex` is toggled off-then-on. `lastSync` only advances on a
   // clean run, so partial-failure syncs are retried from the prior cursor.
   const nextAssets: Record<string, string> = { ...previousAssets };
   // Drop renamed ids (they'll be re-added with the new key below).
   for (const r of renamed) delete nextAssets[r.id];
-  for (const e of manifest) nextAssets[e.id] = e.key;
+  for (const e of manifest) if (!failedDownloadKeys.has(e.key)) nextAssets[e.id] = e.key;
   // Drop ids whose key was pruned (orphans we just removed from disk).
   if (result.removed.length > 0) {
     const removedKeys = new Set(result.removed);
@@ -1787,7 +1671,7 @@ function printChanges(r: SyncResult, indent: string, opts: { includeRenames: boo
   }
 }
 
-function printRenames(renamed: RenameInfo[], opts: { withHints: boolean }): void {
+function printRenames(renamed: KeyRename[], opts: { withHints: boolean }): void {
   if (renamed.length === 0) return;
   console.log();
   console.log(opts.withHints ? kleur.bold('Renamed assets — update imports:') : kleur.cyan('Renames detected:'));
@@ -1858,69 +1742,6 @@ function printOrphans(orphans: string[]) {
     console.log(`  ${kleur.dim('?')} ${relative(process.cwd(), p)}`);
   }
   console.log(kleur.dim('  You passed --no-prune, so these were kept. Remove the flag to delete them.'));
-}
-
-export interface LegacyFolder {
-  /** Absolute path of the stale `<slug>-N/` folder on disk. */
-  abs: string;
-  /** Just the folder basename, e.g. `cards-2`. */
-  legacyName: string;
-  /** The de-suffixed slug currently in the manifest, e.g. `cards`. */
-  currentSlug: string;
-}
-
-/**
- * Find top-level disk folders whose name matches `<currentSlug>-<n>` for some
- * slug present in the manifest. These are unambiguously legacy artifacts
- * from a server-side slug rule change (e.g. per-user → per-project
- * uniqueness) — the canonical copy now lives under `<currentSlug>/`, and the
- * suffixed folder's PNGs are stale.
- *
- * Only scans the FIRST level under outDir; nested folders are user content.
- * Returns `[]` when outDir doesn't exist or when no remote slugs are known
- * (defensive — never wipe folders when we have no manifest to compare to).
- */
-export async function findLegacySuffixFolders(
-  outDir: string,
-  knownFolderSlugs: Set<string>,
-  cwd: string = process.cwd(),
-): Promise<LegacyFolder[]> {
-  if (knownFolderSlugs.size === 0) return [];
-  const root = resolve(cwd, outDir);
-  if (!existsSync(root)) return [];
-  let entries;
-  try {
-    entries = await readdir(root, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  const out: LegacyFolder[] = [];
-  for (const ent of entries) {
-    if (!ent.isDirectory()) continue;
-    if (ent.name.startsWith('.')) continue;
-    // Skip folders that ARE known slugs — only suffixed siblings are suspect.
-    if (knownFolderSlugs.has(ent.name)) continue;
-    const m = /^(.+)-(\d+)$/.exec(ent.name);
-    if (!m) continue;
-    const base = m[1];
-    if (!knownFolderSlugs.has(base)) continue;
-    out.push({
-      abs: resolve(root, ent.name),
-      legacyName: ent.name,
-      currentSlug: base,
-    });
-  }
-  return out;
-}
-
-function printLegacyFolders(legacy: LegacyFolder[]): void {
-  if (legacy.length === 0) return;
-  console.log();
-  console.log(kleur.bold('Legacy slug folders removed — update your imports:'));
-  for (const lf of legacy) {
-    console.log(`  ${kleur.red('-')} ${lf.legacyName}/  ${kleur.dim(`→ now ${lf.currentSlug}/`)}`);
-    console.log(`    ${kleur.dim(`Find/replace in your project:  ${lf.legacyName}/  →  ${lf.currentSlug}/`)}`);
-  }
 }
 
 // Note: orphan scan delegates to `walkOutDirPngs` in util/paths.ts (shared

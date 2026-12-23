@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- `sync` deletes a file only when it wrote that file for a sprite that is now gone or renamed. It used to delete:
+  - a folder of your own named like a MagicPixel folder plus a number (`enemies-2/` beside `enemies/`), with everything in it;
+  - the other artboards of a file when one was added in front of them or deleted, until the next full check;
+  - a sprite when a duplicate of it arrived, or a sprite that had taken over another one's old name.
+- An artboard added in front of a sprite that belongs to your game no longer overwrites that game file.
+- Unity: a sprite, file or folder you rename in MagicPixel keeps its `.meta`, so its import settings stay and scenes and prefabs keep pointing at it. Before, it came back with a new `.meta` and the default settings.
+- Unity: a new artboard never gets the GUID of another one in the same file.
+- A renamed sprite keeps its old file until the new one has arrived, instead of leaving your game without it when the download fails.
+- Renaming a file with several artboards prints one old → new hint for each sprite, not every combination.
+
 ## [0.6.8] - 2026-12-12
 
 ### Added

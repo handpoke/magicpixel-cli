@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
   IDLE_BACKOFF_THRESHOLDS,
-  needsLocalPngWalk,
   nextBackoffForIdle,
   pushWasActive,
 } from '../src/commands/sync.js';
@@ -74,22 +73,5 @@ describe('pushWasActive', () => {
     expect(pushWasActive({ ...idle, created: 1 })).toBe(true);
     expect(pushWasActive({ ...idle, updated: 1 })).toBe(true);
     expect(pushWasActive({ ...idle, imported: 1 })).toBe(true);
-  });
-});
-
-// The idle incremental tick must not walk the output tree; a full sync always
-// must (skipping there would silently disable pruning).
-describe('needsLocalPngWalk', () => {
-  it('always walks on a full sync', () => {
-    expect(needsLocalPngWalk(undefined, 0)).toBe(true);
-    expect(needsLocalPngWalk(undefined, 5)).toBe(true);
-  });
-
-  it('skips the walk on an idle incremental tick', () => {
-    expect(needsLocalPngWalk('2026-08-27T00:00:00Z', 0)).toBe(false);
-  });
-
-  it('walks incrementally when something is download-bound (rename fallback)', () => {
-    expect(needsLocalPngWalk('2026-08-27T00:00:00Z', 1)).toBe(true);
   });
 });

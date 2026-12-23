@@ -10,11 +10,15 @@
  *
  * GUIDs are derived deterministically from the asset identity, so re-running
  * sync never changes a sprite's GUID and Unity scene/prefab references survive.
+ * The identity is the artboard's place in its document, which passes to another
+ * artboard when one is added or removed in front of it, so a new `.meta` never
+ * takes a GUID that stands beside it already.
  */
 
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, readdir, unlink, writeFile } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
 
 export const DEFAULT_UNITY_PPU = 32;
 
@@ -140,7 +144,7 @@ TextureImporter:
 }
 
 export interface UnityMetaSprite {
-  /** Manifest asset id — the GUID seed (stable across renames). */
+  /** Manifest entry id — the GUID seed (stable across renames). */
   id: string;
   /** Absolute path of the synced PNG. */
   pngPath: string;
@@ -149,6 +153,18 @@ export interface UnityMetaSprite {
 export interface UnityMetaResult {
   written: number;
   failed: number;
+}
+
+/** The GUIDs of every `.meta` in a folder. */
+async function guidsIn(dir: string): Promise<Set<string>> {
+  const guids = new Set<string>();
+  for (const name of await readdir(dir)) {
+    if (!name.endsWith('.meta')) continue;
+    const meta = await readFile(join(dir, name), 'utf8').catch(() => '');
+    const guid = /^guid: *([0-9a-f]{32})/m.exec(meta)?.[1];
+    if (guid) guids.add(guid);
+  }
+  return guids;
 }
 
 /**
@@ -164,11 +180,18 @@ export async function writeMissingUnityMetas(
   ppu: number = DEFAULT_UNITY_PPU,
 ): Promise<UnityMetaResult> {
   const result: UnityMetaResult = { written: 0, failed: 0 };
+  const guidsByDir = new Map<string, Set<string>>();
   for (const sprite of sprites) {
     const metaPath = `${sprite.pngPath}.meta`;
     if (!existsSync(sprite.pngPath) || existsSync(metaPath)) continue;
     try {
-      await writeFile(metaPath, buildTextureImporterMeta(unityGuid(sprite.id), ppu));
+      const dir = dirname(sprite.pngPath);
+      const taken = guidsByDir.get(dir) ?? (await guidsIn(dir));
+      guidsByDir.set(dir, taken);
+      let guid = unityGuid(sprite.id);
+      if (taken.has(guid)) guid = unityGuid(`${sprite.id}/${basename(sprite.pngPath)}`);
+      taken.add(guid);
+      await writeFile(metaPath, buildTextureImporterMeta(guid, ppu));
       result.written++;
     } catch {
       // Non-fatal: Unity generates its own default .meta on import. Counted
@@ -177,6 +200,37 @@ export async function writeMissingUnityMetas(
     }
   }
   return result;
+}
+
+/**
+ * Move each renamed sprite's `.meta` to its new name, so the importer settings
+ * and the GUID that scenes and prefabs point at stay with the sprite. Every
+ * one is read before any is written, so sprites that trade names or pass them
+ * on each keep their own; one that already stands at a new name stays.
+ */
+export async function moveUnityMetas(moves: readonly { from: string; to: string }[]): Promise<void> {
+  const metas = new Map<string, Buffer>();
+  for (const { from } of moves) {
+    const meta = await readFile(`${from}.meta`).catch(() => null);
+    if (meta) metas.set(from, meta);
+  }
+  const moved = new Set<string>();
+  const placed = new Set<string>();
+  for (const { from, to } of moves) {
+    const meta = metas.get(from);
+    if (!meta || moved.has(from) || placed.has(to) || !existsSync(to)) continue;
+    if (existsSync(`${to}.meta`) && !metas.has(to)) continue;
+    try {
+      await writeFile(`${to}.meta`, meta);
+    } catch {
+      continue; // The old one stays; a new one is written like for any sprite without.
+    }
+    moved.add(from);
+    placed.add(to);
+  }
+  for (const from of moved) {
+    if (!placed.has(from)) await unlink(`${from}.meta`).catch(() => {});
+  }
 }
 
 /** 9-slice insets in pixels from the manifest (`border`), measured from each edge. */
