@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.9] - 2026-12-23
+
 ### Fixed
 - `sync` deletes a file only when it wrote that file for a sprite that is now gone or renamed. It used to delete:
   - a folder of your own named like a MagicPixel folder plus a number (`enemies-2/` beside `enemies/`), with everything in it;
@@ -169,10 +171,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `start` now checks the saved or environment key before syncing; a rejected saved key re-opens the key prompt instead of failing every request with 401.
 - `start` asks "all sprites, or one folder?" on game projects; `--folder <path>` answers it up front.
 - Rejected-key errors point to `login` first.
-
-## [Unreleased]
-
-## [0.6.8] - 2026-12-12
 
 ## [0.5.29]
 
